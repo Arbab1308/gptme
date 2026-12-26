@@ -314,8 +314,11 @@ def _split_search_args(name: str, args: list[str]) -> tuple[list[str], set[int]]
                             and args[index].isascii()
                             and args[index].isdigit()
                         )
-            if is_regexp and consumes_next and index < len(args):
-                patterns.add(index)
+            if is_regexp:
+                if consumes_next and index < len(args):
+                    patterns.add(index)
+                elif not consumes_next:
+                    patterns.add(index - 1)
             if consumes_next:
                 index += 1
             continue
@@ -537,27 +540,96 @@ def _input_redirections(cmd: str) -> tuple[str, list[str]]:
     return "".join(chars), targets
 
 
-def _quoted_words(piece: str, count: int) -> list[bool]:
-    """Per word of ``piece``: whether it is a single fully quoted string.
+def _is_single_quoted_string(text: str) -> bool:
+    """Whether ``text`` is one fully quoted string (no unquoted parts)."""
+    return (
+        len(text) >= 2
+        and text[0] in "'\""
+        and text[-1] == text[0]
+        and text.count(text[0]) == 2
+    )
 
-    Lex again without unquoting so the quote characters stay visible. A word
-    like ``'TODO.*'`` is passed to the program verbatim; ``.e*`` or ``.e'*'v``
-    are expanded or only partly protected, so they count as unquoted. If the
-    two lexings disagree on the word count, nothing counts as quoted.
+
+def _is_quoted_word_or_attached_option(word: str) -> bool:
+    """Whether ``word`` is a single quoted string or an option with a quoted value.
+
+    Accepts ``'TODO.*'`` as well as attached options like ``--regexp='import .*'``
+    or ``-e'import .*'`` where the unquoted option prefix contains no glob
+    metacharacters and the entire attached value is one quoted string. Partly
+    quoted non-option words like ``.e'*'`` stay False.
     """
-    lexer = shlex.shlex(piece, posix=False, punctuation_chars="><")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    raw = list(lexer)
-    if len(raw) != count:
+    if _is_single_quoted_string(word):
+        return True
+    if not word.startswith("-") or len(word) < 4:
+        return False
+    for quote in ("'", '"'):
+        pos = word.find(quote)
+        if pos > 1 and not any(c in word[:pos] for c in "*?[{"):
+            return _is_single_quoted_string(word[pos:])
+    return False
+
+
+def _split_raw_words(piece: str) -> list[str] | None:
+    """Split ``piece`` on unquoted whitespace while keeping quote characters."""
+    words: list[str] = []
+    current: list[str] = []
+    in_quote: str | None = None
+    index = 0
+    while index < len(piece):
+        ch = piece[index]
+        if in_quote is None:
+            if ch.isspace():
+                if current:
+                    words.append("".join(current))
+                    current = []
+                index += 1
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+                current.append(ch)
+                index += 1
+                continue
+            if ch == "\\":
+                if index + 1 >= len(piece):
+                    return None
+                current.append(ch)
+                current.append(piece[index + 1])
+                index += 2
+                continue
+            current.append(ch)
+            index += 1
+        else:
+            if in_quote == '"' and ch == "\\":
+                if index + 1 >= len(piece):
+                    return None
+                current.append(ch)
+                current.append(piece[index + 1])
+                index += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            current.append(ch)
+            index += 1
+    if in_quote is not None:
+        return None
+    if current:
+        words.append("".join(current))
+    return words
+
+
+def _quoted_words(piece: str, count: int) -> list[bool]:
+    """Per word of ``piece``: whether it is safe from shell glob expansion.
+
+    Split on unquoted whitespace without stripping quotes so the quote
+    characters stay visible. A word like ``'TODO.*'`` or
+    ``--regexp='import .*'`` is passed to the program verbatim; ``.e*``,
+    ``.e'*'`` or ``--regexp=import.*`` count as unquoted. If the two lexings
+    disagree on the word count, nothing counts as quoted.
+    """
+    raw = _split_raw_words(piece)
+    if raw is None or len(raw) != count:
         return [False] * count
-    return [
-        len(word) >= 2
-        and word[0] in "'\""
-        and word[-1] == word[0]
-        and word.count(word[0]) == 2
-        for word in raw
-    ]
+    return [_is_quoted_word_or_attached_option(word) for word in raw]
 
 
 def _command_segments(
@@ -963,15 +1035,12 @@ def _has_sensitive_args(cmd: str, cwd: Path | None = None) -> bool:
                 continue
             # A quoted search pattern is a regex for grep, never a glob.
             # A word with no glob metacharacter reaches grep unchanged, quoted or not.
-            candidates.append(
-                (
-                    token,
-                    arg_index in patterns
-                    and (quoted[arg_index + 1] or not any(c in token for c in "*?[{")),
-                )
+            is_pat = arg_index in patterns and (
+                quoted[arg_index + 1] or not any(c in token for c in "*?[{")
             )
+            candidates.append((token, is_pat))
             if (value := _attached_option_value(name, token)) is not None:
-                candidates.append((value, False))
+                candidates.append((value, is_pat))
         skip_name_rule = _only_reports_names(name, args)
         # A bare ``*`` can match any visible name, so look at what it matches.
         # Only in the start directory, and not beside a redirection or heredoc:

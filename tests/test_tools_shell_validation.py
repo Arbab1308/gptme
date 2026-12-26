@@ -1887,12 +1887,40 @@ class TestSensitiveArgs:
             "grep -e '.en?' .en?",
             "grep .env* '.env*'",
             # Partly quoted words still glob.
-            "grep -e'.e*' notes.txt",
+            "grep -e'.e'* notes.txt",
             "grep .e'*' notes.txt",
         ],
     )
     def test_search_file_operand_glob_still_confirmed(self, cmd: str):
         """Only the pattern is exempt; file operands still expand to secrets."""
+        assert not is_allowlisted(cmd)
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "grep --regexp='import .*' src.py",
+            "grep -e'import .*' src.py",
+            "grep -ie'import .*' src.py",
+            "grep -e 'import .*' src.py",
+            "rg --regexp='import .*' src.py",
+            "rg -e'import .*' src.py",
+        ],
+    )
+    def test_attached_regex_option_values_allowlisted(self, cmd: str):
+        """Attached quoted regex values (-e'...', --regexp='...') are patterns, not paths."""
+        assert is_allowlisted(cmd)
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "grep --regexp=import.* src.py",
+            "grep -eimport.* src.py",
+            "grep --file=/etc/shadow src.py",
+            "grep -f/etc/shadow src.py",
+        ],
+    )
+    def test_attached_unquoted_or_file_options_still_confirmed(self, cmd: str):
+        """Unquoted attached regex globs and attached file options still require confirmation."""
         assert not is_allowlisted(cmd)
 
     def test_glob_may_name_secret_edges(self):
